@@ -389,7 +389,7 @@ async fn inner_main(
                 server_cfg.experimental_identity_header.required,
             ))
             .layer(nativelink_util::telemetry::InFlightLayer::new(
-                SERVER_METRICS.inflight_requests.clone(),
+                &SERVER_METRICS,
             ));
 
         if let Some(health_cfg) = services.health {

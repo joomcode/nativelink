@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nativelink_error::Code;
 use nativelink_util::action_messages::{ActionResult, ActionStage};
 use nativelink_util::metrics::{
     CACHE_METRICS, CONNECTION_MANAGER_METRICS, CacheMetricAttrs, EXECUTION_IDENTITY_OTHER,
     EXECUTION_IDENTITY_UNKNOWN, EXECUTION_METRICS, ExecutionMetricAttrs, ExecutionStage,
-    WORKER_POOL_METRICS, make_execution_attributes,
+    FailureReason, WORKER_POOL_METRICS, make_execution_attributes,
 };
 use opentelemetry::KeyValue;
 
@@ -82,6 +83,44 @@ fn test_execution_metric_attrs() {
             .iter()
             .any(|kv| kv.key.as_str() == "execution_result" && kv.value.to_string() == "success")
     );
+}
+
+#[test]
+fn test_execution_failure_reason() {
+    assert_eq!(
+        FailureReason::from_action_error(Code::DeadlineExceeded),
+        FailureReason::ActionTimeout
+    );
+    assert_eq!(
+        FailureReason::from_action_error(Code::FailedPrecondition),
+        FailureReason::MissingInputs
+    );
+    assert_eq!(
+        FailureReason::from_action_error(Code::Internal),
+        FailureReason::ActionError
+    );
+
+    let attrs = ExecutionMetricAttrs::new(&[]);
+    for (reason, label) in [
+        (FailureReason::RetriesExhausted, "retries_exhausted"),
+        (FailureReason::ActionTimeout, "action_timeout"),
+        (FailureReason::MissingInputs, "missing_inputs"),
+        (FailureReason::ActionError, "action_error"),
+    ] {
+        let failure = attrs.completed_failure(reason);
+        assert!(
+            failure.iter().any(
+                |kv| kv.key.as_str() == "execution_result" && kv.value.to_string() == "failure"
+            )
+        );
+        assert!(
+            failure
+                .iter()
+                .any(|kv| kv.key.as_str() == "execution_failure_reason"
+                    && kv.value.to_string() == label),
+            "{reason:?} must be labelled {label}"
+        );
+    }
 }
 
 #[test]

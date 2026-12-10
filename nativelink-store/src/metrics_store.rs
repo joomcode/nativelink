@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use nativelink_error::Error;
+use nativelink_error::{Code, Error};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
@@ -12,6 +12,20 @@ use nativelink_util::metrics::{STORE_METRICS, StoreMetricAttrs, StoreType};
 use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
+use opentelemetry::KeyValue;
+
+/// Milliseconds since `start`, with sub-millisecond precision.
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Counts one operation and records its duration.
+fn record(start: Instant, attrs: &[KeyValue]) {
+    STORE_METRICS.store_operations.add(1, attrs);
+    STORE_METRICS
+        .store_operation_duration
+        .record(elapsed_ms(start), attrs);
+}
 
 #[derive(MetricsComponent, Debug)]
 pub struct MetricsStore {
@@ -39,24 +53,39 @@ impl StoreDriver for MetricsStore {
     ) -> Result<(), Error> {
         let start = Instant::now();
         let result = self.inner.has_with_results(digests, results).await;
-        let duration_ms = start.elapsed().as_millis();
-        for res in results {
-            if res.is_some() {
-                STORE_METRICS
+        let metrics = &*STORE_METRICS;
+        // Counts are per key, but the duration is one sample per call: a batch
+        // of keys takes one round trip, and a sample per key would weigh the
+        // latency by batch size.
+        let duration_attrs = if result.is_err() {
+            // `results` is not filled on an error. Without this, every key
+            // would count as a miss.
+            metrics
+                .store_operations
+                .add(digests.len() as u64, self.attrs.read_error());
+            self.attrs.read_error()
+        } else {
+            let hits = results.iter().filter(|res| res.is_some()).count();
+            let misses = results.len() - hits;
+            if hits > 0 {
+                metrics
                     .store_operations
-                    .add(1, &self.attrs.cache_hit());
-                STORE_METRICS
-                    .store_operation_duration
-                    .record(duration_ms as f64, &self.attrs.cache_hit());
-            } else {
-                STORE_METRICS
-                    .store_operations
-                    .add(1, &self.attrs.cache_miss());
-                STORE_METRICS
-                    .store_operation_duration
-                    .record(duration_ms as f64, &self.attrs.cache_miss());
+                    .add(hits as u64, self.attrs.cache_hit());
             }
-        }
+            if misses > 0 {
+                metrics
+                    .store_operations
+                    .add(misses as u64, self.attrs.cache_miss());
+            }
+            if hits > 0 {
+                self.attrs.cache_hit()
+            } else {
+                self.attrs.cache_miss()
+            }
+        };
+        metrics
+            .store_operation_duration
+            .record(elapsed_ms(start), duration_attrs);
 
         result
     }
@@ -69,22 +98,12 @@ impl StoreDriver for MetricsStore {
     ) -> Result<u64, Error> {
         let start = Instant::now();
         let result = self.inner.update(key, reader, upload_size).await;
-        let duration_ms = start.elapsed().as_millis();
-        if result.is_ok() {
-            STORE_METRICS
-                .store_operations
-                .add(1, &self.attrs.write_success());
-            STORE_METRICS
-                .store_operation_duration
-                .record(duration_ms as f64, &self.attrs.write_success());
+        let attrs = if result.is_ok() {
+            self.attrs.write_success()
         } else {
-            STORE_METRICS
-                .store_operations
-                .add(1, &self.attrs.write_error());
-            STORE_METRICS
-                .store_operation_duration
-                .record(duration_ms as f64, &self.attrs.write_error());
-        }
+            self.attrs.write_error()
+        };
+        record(start, attrs);
 
         result
     }
@@ -98,22 +117,13 @@ impl StoreDriver for MetricsStore {
     ) -> Result<(), Error> {
         let start = Instant::now();
         let result = self.inner.get_part(key, writer, offset, length).await;
-        let duration_ms = start.elapsed().as_millis();
-        if result.is_ok() {
-            STORE_METRICS
-                .store_operations
-                .add(1, &self.attrs.read_success());
-            STORE_METRICS
-                .store_operation_duration
-                .record(duration_ms as f64, &self.attrs.read_success());
-        } else {
-            STORE_METRICS
-                .store_operations
-                .add(1, &self.attrs.read_error());
-            STORE_METRICS
-                .store_operation_duration
-                .record(duration_ms as f64, &self.attrs.read_error());
-        }
+        let attrs = match &result {
+            Ok(()) => self.attrs.read_success(),
+            // A missing key is a cache miss, not a failure of the store.
+            Err(err) if err.code == Code::NotFound => self.attrs.cache_miss(),
+            Err(_) => self.attrs.read_error(),
+        };
+        record(start, attrs);
 
         result
     }

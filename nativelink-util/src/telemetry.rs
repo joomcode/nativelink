@@ -17,6 +17,7 @@ use core::time::Duration;
 use std::collections::HashMap;
 use std::env;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD_NO_PAD;
@@ -24,7 +25,7 @@ use ginepro::LoadBalancedChannel;
 use hyper::http::Response;
 use nativelink_error::{Code, ResultExt, make_err};
 use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
-use opentelemetry::metrics::UpDownCounter;
+use opentelemetry::metrics::{Counter, Histogram, UpDownCounter};
 use opentelemetry::propagation::{Injector, TextMapCompositePropagator};
 use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 use opentelemetry::{KeyValue, global};
@@ -50,7 +51,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, Registry, fmt, registry};
 use uuid::Uuid;
 
-use crate::metrics::UpDownGuard;
+use crate::metrics::{ServerMetrics, UpDownGuard};
 use crate::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
 
 /// The OTLP "service.name" field for all nativelink services.
@@ -408,19 +409,29 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
     }
 }
 
-/// Counts requests in progress on `counter`, labelled with the request path.
+/// Counts the gRPC requests that a server serves, labelled with `rpc.path`.
 ///
-/// A request counts from `call` until its response body is dropped, not until
-/// the response headers are ready: a `ByteStream` `Read` or `Write` does its
-/// work while the body streams.
+/// - [`ServerMetrics::inflight_requests`] counts a request from `call` until its
+///   response body is dropped, not until the response headers are ready: a
+///   `ByteStream` `Read` or `Write` does its work while the body streams.
+/// - When the response ends, [`ServerMetrics::requests`] counts it and
+///   [`ServerMetrics::request_duration`] records it, both with
+///   `rpc.grpc.status_code`. A response that the client drops before its end
+///   counts as `CANCELLED`, and one that ends without a status as `UNKNOWN`.
 #[derive(Debug, Clone)]
 pub struct InFlightLayer {
-    counter: UpDownCounter<i64>,
+    inflight: UpDownCounter<i64>,
+    requests: Counter<u64>,
+    duration: Histogram<f64>,
 }
 
 impl InFlightLayer {
-    pub const fn new(counter: UpDownCounter<i64>) -> Self {
-        Self { counter }
+    pub fn new(metrics: &ServerMetrics) -> Self {
+        Self {
+            inflight: metrics.inflight_requests.clone(),
+            requests: metrics.requests.clone(),
+            duration: metrics.request_duration.clone(),
+        }
     }
 }
 
@@ -430,7 +441,7 @@ impl<S> tower::Layer<S> for InFlightLayer {
     fn layer(&self, inner: S) -> Self::Service {
         InFlightMiddleware {
             inner,
-            counter: self.counter.clone(),
+            layer: self.clone(),
         }
     }
 }
@@ -438,7 +449,7 @@ impl<S> tower::Layer<S> for InFlightLayer {
 #[derive(Debug, Clone)]
 pub struct InFlightMiddleware<S> {
     inner: S,
-    counter: UpDownCounter<i64>,
+    layer: InFlightLayer,
 }
 
 impl<S, ReqBody, ResBody> tower::Service<hyper::http::Request<ReqBody>> for InFlightMiddleware<S>
@@ -458,27 +469,68 @@ where
     }
 
     fn call(&mut self, req: hyper::http::Request<ReqBody>) -> Self::Future {
-        let guard = UpDownGuard::new(
-            self.counter.clone(),
-            vec![KeyValue::new("rpc.path", req.uri().path().to_string())],
-        );
+        let path = KeyValue::new("rpc.path", req.uri().path().to_string());
+        let mut record = RequestRecord {
+            _inflight: UpDownGuard::new(self.layer.inflight.clone(), vec![path.clone()]),
+            requests: self.layer.requests.clone(),
+            duration: self.layer.duration.clone(),
+            path,
+            start: Instant::now(),
+            status: None,
+            ended: false,
+        };
         let response = self.inner.call(req);
         Box::pin(async move {
-            Ok(response.await?.map(|inner| InFlightBody {
-                inner,
-                _guard: guard,
-            }))
+            let response = response.await?;
+            // A trailers-only response, which tonic sends for most errors,
+            // carries the status in the headers.
+            record.status = grpc_status(response.headers());
+            Ok(response.map(|inner| InFlightBody { inner, record }))
         })
     }
 }
 
+fn grpc_status(headers: &hyper::http::HeaderMap) -> Option<i64> {
+    headers.get("grpc-status")?.to_str().ok()?.parse().ok()
+}
+
+/// Records one request when it is dropped, which is after its response ends
+/// or when the client goes away.
+#[derive(Debug)]
+struct RequestRecord {
+    _inflight: UpDownGuard,
+    requests: Counter<u64>,
+    duration: Histogram<f64>,
+    path: KeyValue,
+    start: Instant,
+    status: Option<i64>,
+    ended: bool,
+}
+
+impl Drop for RequestRecord {
+    fn drop(&mut self) {
+        let status = self.status.unwrap_or(if self.ended {
+            Code::Unknown as i64
+        } else {
+            Code::Cancelled as i64
+        });
+        let attributes = [
+            self.path.clone(),
+            KeyValue::new("rpc.grpc.status_code", status),
+        ];
+        self.requests.add(1, &attributes);
+        self.duration
+            .record(self.start.elapsed().as_secs_f64(), &attributes);
+    }
+}
+
 pin_project_lite::pin_project! {
-    /// Response body that holds an [`InFlightLayer`] count until dropped.
+    /// Response body that holds an [`InFlightLayer`] record until dropped.
     #[derive(Debug)]
     pub struct InFlightBody<B> {
         #[pin]
         inner: B,
-        _guard: UpDownGuard,
+        record: RequestRecord,
     }
 }
 
@@ -490,7 +542,18 @@ impl<B: hyper::body::Body> hyper::body::Body for InFlightBody<B> {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        self.project().inner.poll_frame(cx)
+        let this = self.project();
+        let poll = this.inner.poll_frame(cx);
+        match &poll {
+            core::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Some(status) = frame.trailers_ref().and_then(grpc_status) {
+                    this.record.status = Some(status);
+                }
+            }
+            core::task::Poll::Ready(Some(Err(_)) | None) => this.record.ended = true,
+            core::task::Poll::Pending => {}
+        }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {

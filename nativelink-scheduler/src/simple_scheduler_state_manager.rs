@@ -17,6 +17,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::string::ToString;
 use std::sync::{Arc, Weak};
+use std::time::SystemTime;
 use std::{env, vec};
 
 use async_lock::Mutex;
@@ -30,8 +31,8 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{
-    EXECUTION_IDENTITY, EXECUTION_INSTANCE, EXECUTION_METRICS, EXECUTION_RESULT, EXECUTION_STAGE,
-    ExecutionMetricAttrs, ExecutionResult, ExecutionStage, identity_label,
+    EXECUTION_IDENTITY, EXECUTION_INSTANCE, EXECUTION_METRICS, EXECUTION_STAGE,
+    ExecutionMetricAttrs, ExecutionStage, FailureReason, identity_label,
     register_queued_actions_callback,
 };
 use nativelink_util::operation_state_manager::{
@@ -133,9 +134,26 @@ impl SchedulerMetrics {
             .record(duration_secs, self.attrs_for_identity(identity).queued());
     }
 
-    pub fn record_completion(&self, identity: &str, result: ExecutionResult) {
+    /// Counts a finished action once, by result.
+    ///
+    /// `retries_exhausted` is true when the scheduler, not the worker, put the
+    /// error in the result after the last allowed attempt. That is the only
+    /// failure of the build farm itself.
+    pub fn record_completion(&self, identity: &str, stage: &ActionStage, retries_exhausted: bool) {
         let identity_attrs = self.attrs_for_identity(identity);
-        let attrs = Self::attrs_for_completion_result(&identity_attrs, result);
+        let attrs = match stage {
+            ActionStage::Completed(action_result) => match &action_result.error {
+                None => identity_attrs.completed_success(),
+                Some(_) if retries_exhausted => {
+                    identity_attrs.completed_failure(FailureReason::RetriesExhausted)
+                }
+                Some(err) => {
+                    identity_attrs.completed_failure(FailureReason::from_action_error(err.code))
+                }
+            },
+            ActionStage::CompletedFromCache(_) => identity_attrs.completed_cache_hit(),
+            _ => return,
+        };
         EXECUTION_METRICS.execution_completed_count.add(1, attrs);
 
         EXECUTION_METRICS.execution_active_count.add(-1, attrs);
@@ -163,19 +181,6 @@ impl SchedulerMetrics {
             ActionStage::Completed(_) | ActionStage::CompletedFromCache(_) => {
                 attrs.completed_success()
             }
-        }
-    }
-
-    fn attrs_for_completion_result(
-        attrs: &ExecutionMetricAttrs,
-        result: ExecutionResult,
-    ) -> &[KeyValue] {
-        match result {
-            ExecutionResult::Success => attrs.completed_success(),
-            ExecutionResult::Failure => attrs.completed_failure(),
-            ExecutionResult::Cancelled => attrs.completed_cancelled(),
-            ExecutionResult::Timeout => attrs.completed_timeout(),
-            ExecutionResult::CacheHit => attrs.completed_cache_hit(),
         }
     }
 
@@ -212,21 +217,6 @@ impl SchedulerMetrics {
             EXECUTION_INSTANCE,
             self.instance_name.clone(),
         )]
-    }
-
-    #[must_use]
-    pub const fn result_from_stage(stage: &ActionStage) -> Option<ExecutionResult> {
-        match stage {
-            ActionStage::Completed(result) => {
-                if result.error.is_some() {
-                    Some(ExecutionResult::Failure)
-                } else {
-                    Some(ExecutionResult::Success)
-                }
-            }
-            ActionStage::CompletedFromCache(_) => Some(ExecutionResult::CacheHit),
-            _ => None,
-        }
     }
 }
 
@@ -659,7 +649,8 @@ where
         previous_stage: &ActionStage,
         new_stage: &ActionStage,
         is_retry: bool,
-        action_insert_timestamp: std::time::SystemTime,
+        retries_exhausted: bool,
+        queued_since: SystemTime,
     ) {
         let action_state = awaited_action.state();
         let instance_name = awaited_action
@@ -681,31 +672,14 @@ where
         // Record stage transition
         EXECUTION_METRICS.execution_stage_transitions.add(1, &attrs);
 
-        // For completed actions, record the completion count with result
-        match &action_state.stage {
-            ActionStage::Completed(action_result) => {
-                let result = if action_result.exit_code == 0 {
-                    ExecutionResult::Success
-                } else {
-                    ExecutionResult::Failure
-                };
-                attrs.push(KeyValue::new(EXECUTION_RESULT, result));
-                EXECUTION_METRICS.execution_completed_count.add(1, &attrs);
-            }
-            ActionStage::CompletedFromCache(_) => {
-                attrs.push(KeyValue::new(EXECUTION_RESULT, ExecutionResult::CacheHit));
-                EXECUTION_METRICS.execution_completed_count.add(1, &attrs);
-            }
-            _ => {}
-        }
-
         // Record metrics for the stage transition
         self.record_action_update_metrics(
             identity,
             previous_stage,
             new_stage,
             is_retry,
-            action_insert_timestamp,
+            retries_exhausted,
+            queued_since,
         )
         .await;
     }
@@ -719,7 +693,8 @@ where
         previous_stage: &ActionStage,
         new_stage: &ActionStage,
         is_retry: bool,
-        action_insert_timestamp: std::time::SystemTime,
+        retries_exhausted: bool,
+        queued_since: SystemTime,
     ) {
         // Only record if the stage actually changed
         if core::mem::discriminant(previous_stage) != core::mem::discriminant(new_stage) {
@@ -731,10 +706,12 @@ where
                 new_stage,
             );
 
-            // Record queue time when transitioning from Queued to Executing
+            // Record queue time when transitioning from Queued to Executing.
+            // `queued_since` is the last time the action entered Queued, so a
+            // retry does not count the run time of the attempt before it.
             if matches!(previous_stage, ActionStage::Queued)
                 && matches!(new_stage, ActionStage::Executing)
-                && let Ok(queue_duration) = action_insert_timestamp.elapsed()
+                && let Ok(queue_duration) = (self.now_fn)().now().duration_since(queued_since)
             {
                 self.scheduler_metrics
                     .record_queue_time(identity, queue_duration.as_secs_f64());
@@ -742,9 +719,8 @@ where
 
             // Record completion metrics
             if new_stage.is_finished() {
-                if let Some(result) = SchedulerMetrics::result_from_stage(new_stage) {
-                    self.scheduler_metrics.record_completion(identity, result);
-                }
+                self.scheduler_metrics
+                    .record_completion(identity, new_stage, retries_exhausted);
 
                 if new_stage.has_action_result() && matches!(new_stage, ActionStage::Completed(_)) {
                     let result = match new_stage {
@@ -1098,9 +1074,8 @@ where
             "Worker not alive via registry or timestamp, timing out operation"
         );
 
-        // Record timeout metric
-        self.scheduler_metrics
-            .record_timeout(identity_of(&awaited_action));
+        // No completion is counted here. The error below requeues the action,
+        // or completes it as `retries_exhausted` after the last attempt.
 
         self.assign_operation(
             operation_id,
@@ -1147,7 +1122,7 @@ where
             retry_count += 1;
             if retry_count > 1 {
                 let base_delay = BASE_RETRY_DELAY_MS * (1 << (retry_count - 2).min(4));
-                let jitter = std::time::SystemTime::now()
+                let jitter = SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| {
                         u64::try_from(d.as_nanos()).expect("u64 error") % MAX_RETRY_JITTER_MS
@@ -1233,7 +1208,7 @@ where
 
             // Capture the previous stage for metrics tracking
             let previous_stage = awaited_action.state().stage.clone();
-            let action_insert_timestamp = awaited_action.action_info().insert_timestamp;
+            let queued_since = awaited_action.state().last_transition_timestamp;
 
             let (stage, is_retry) = match &update {
                 UpdateOperationType::KeepAlive => {
@@ -1319,7 +1294,7 @@ where
                                 )),
                                 ..ActionResult::default()
                             }),
-                            true,
+                            false,
                         )
                     } else {
                         (ActionStage::Queued, true)
@@ -1387,12 +1362,19 @@ where
                 "inner_update_operation SUCCESS"
             );
 
+            // Only an error or a disconnect can complete the action here
+            // with an error that the scheduler made.
+            let retries_exhausted = matches!(
+                update,
+                UpdateOperationType::UpdateWithError(_) | UpdateOperationType::UpdateWithDisconnect
+            ) && matches!(stage, ActionStage::Completed(_));
             self.record_update_success_metrics(
                 &awaited_action,
                 &previous_stage,
                 &stage,
                 is_retry,
-                action_insert_timestamp,
+                retries_exhausted,
+                queued_since,
             )
             .await;
 
@@ -1471,7 +1453,7 @@ where
         }
 
         let previous_stage = awaited_action.state().stage.clone();
-        let action_insert_timestamp = awaited_action.action_info().insert_timestamp;
+        let queued_since = awaited_action.state().last_transition_timestamp;
         let now = (self.now_fn)().now();
         awaited_action.set_worker_id(Some(worker_id.clone()), now);
         awaited_action.worker_set_state(
@@ -1490,7 +1472,7 @@ where
         Ok(Some(PendingAssignment {
             awaited_action,
             previous_stage,
-            action_insert_timestamp,
+            queued_since,
         }))
     }
 
@@ -1846,7 +1828,8 @@ where
                         &prepared.previous_stage,
                         &ActionStage::Executing,
                         false,
-                        prepared.action_insert_timestamp,
+                        false,
+                        prepared.queued_since,
                     )
                     .await;
                     results[index] = Some(Ok(()));
@@ -1877,5 +1860,5 @@ where
 struct PendingAssignment {
     awaited_action: AwaitedAction,
     previous_stage: ActionStage,
-    action_insert_timestamp: std::time::SystemTime,
+    queued_since: SystemTime,
 }

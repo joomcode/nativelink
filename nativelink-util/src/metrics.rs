@@ -73,6 +73,8 @@ pub const EXECUTION_INSTANCE: &str = "execution_instance";
 pub const EXECUTION_PRIORITY: &str = "execution_priority";
 pub const EXECUTION_EXIT_CODE: &str = "execution_exit_code";
 pub const EXECUTION_IDENTITY: &str = "execution_identity";
+/// Why a completed execution failed. Set only with `execution_result="failure"`.
+pub const EXECUTION_FAILURE_REASON: &str = "execution_failure_reason";
 
 /// `EXECUTION_IDENTITY` value for requests that carry no `enduser.id` baggage.
 pub const EXECUTION_IDENTITY_UNKNOWN: &str = "unknown";
@@ -264,6 +266,56 @@ impl From<ExecutionResult> for Value {
     }
 }
 
+/// Why an execution completed with an error, for [`EXECUTION_FAILURE_REASON`].
+///
+/// Only [`FailureReason::RetriesExhausted`] is a failure of the build farm
+/// itself. The others are results of the action that the worker reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    /// The scheduler gave up after the worker errors or disconnects of
+    /// `max_job_retries` attempts.
+    RetriesExhausted,
+    /// The action ran longer than its own timeout.
+    ActionTimeout,
+    /// The worker did not find an input blob in the CAS.
+    MissingInputs,
+    /// Any other error that the worker put in the action result.
+    ActionError,
+}
+
+impl FailureReason {
+    const ALL: [Self; 4] = [
+        Self::RetriesExhausted,
+        Self::ActionTimeout,
+        Self::MissingInputs,
+        Self::ActionError,
+    ];
+
+    /// Classifies the error that a worker put in an action result.
+    ///
+    /// The worker sets `DeadlineExceeded` when the action runs past its
+    /// timeout, and `FailedPrecondition` when an input is missing from the CAS.
+    #[must_use]
+    pub const fn from_action_error(code: Code) -> Self {
+        match code {
+            Code::DeadlineExceeded => Self::ActionTimeout,
+            Code::FailedPrecondition => Self::MissingInputs,
+            _ => Self::ActionError,
+        }
+    }
+}
+
+impl From<FailureReason> for Value {
+    fn from(reason: FailureReason) -> Self {
+        match reason {
+            FailureReason::RetriesExhausted => Self::from("retries_exhausted"),
+            FailureReason::ActionTimeout => Self::from("action_timeout"),
+            FailureReason::MissingInputs => Self::from("missing_inputs"),
+            FailureReason::ActionError => Self::from("action_error"),
+        }
+    }
+}
+
 /// Pre-allocated attribute combinations for efficient cache metrics collection.
 ///
 /// Avoids runtime allocation by pre-computing common attribute combinations
@@ -380,7 +432,8 @@ pub struct ExecutionMetricAttrs {
     queued: Vec<KeyValue>,
     executing: Vec<KeyValue>,
     completed_success: Vec<KeyValue>,
-    completed_failure: Vec<KeyValue>,
+    // One for each `FailureReason`, in the order of `FailureReason::ALL`.
+    completed_failure: [Vec<KeyValue>; 4],
     completed_cancelled: Vec<KeyValue>,
     completed_timeout: Vec<KeyValue>,
     completed_cache_hit: Vec<KeyValue>,
@@ -412,10 +465,12 @@ impl ExecutionMetricAttrs {
                 ExecutionStage::Completed,
                 Some(ExecutionResult::Success),
             ),
-            completed_failure: make_attrs(
-                ExecutionStage::Completed,
-                Some(ExecutionResult::Failure),
-            ),
+            completed_failure: FailureReason::ALL.map(|reason| {
+                let mut attrs =
+                    make_attrs(ExecutionStage::Completed, Some(ExecutionResult::Failure));
+                attrs.push(KeyValue::new(EXECUTION_FAILURE_REASON, reason));
+                attrs
+            }),
             completed_cancelled: make_attrs(
                 ExecutionStage::Completed,
                 Some(ExecutionResult::Cancelled),
@@ -460,8 +515,8 @@ impl ExecutionMetricAttrs {
         &self.completed_success
     }
     #[must_use]
-    pub fn completed_failure(&self) -> &[KeyValue] {
-        &self.completed_failure
+    pub fn completed_failure(&self, reason: FailureReason) -> &[KeyValue] {
+        &self.completed_failure[reason as usize]
     }
     #[must_use]
     pub fn completed_cancelled(&self) -> &[KeyValue] {
@@ -621,21 +676,27 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
 
         execution_queue_time: meter
             .f64_histogram("execution_queue_time")
-            .with_description("Time spent waiting in queue before execution in seconds")
+            .with_description(
+                "Time from the last time the action was queued until a worker took it, in \
+                 seconds. A retried action is measured from its requeue.",
+            )
             .with_unit("s")
             .with_boundaries(vec![
-                0.001, // 1ms
-                0.01,  // 10ms
-                0.1,   // 100ms
-                0.5,   // 500ms
-                1.0,   // 1s
-                2.0,   // 2s
-                5.0,   // 5s
-                10.0,  // 10s
-                30.0,  // 30s
-                60.0,  // 1 minute
-                300.0, // 5 minutes
-                600.0, // 10 minutes
+                0.001,  // 1ms
+                0.01,   // 10ms
+                0.1,    // 100ms
+                0.5,    // 500ms
+                1.0,    // 1s
+                2.0,    // 2s
+                5.0,    // 5s
+                10.0,   // 10s
+                30.0,   // 30s
+                60.0,   // 1 minute
+                120.0,  // 2 minutes
+                300.0,  // 5 minutes
+                600.0,  // 10 minutes
+                1800.0, // 30 minutes
+                3600.0, // 1 hour
             ])
             .build(),
 
@@ -1898,10 +1959,13 @@ pub static STORE_METRICS: LazyLock<StoreMetrics> = LazyLock::new(|| {
                 50.0,  // 50ms
                 100.0, // 100ms
                 // Higher latency range
-                500.0,   // 500ms
-                1000.0,  // 1 second
-                5000.0,  // 5 seconds
-                10000.0, // 10 seconds
+                500.0,     // 500ms
+                1000.0,    // 1 second
+                5000.0,    // 5 seconds
+                10000.0,   // 10 seconds
+                30000.0,   // 30 seconds
+                60000.0,   // 1 minute
+                300_000.0, // 5 minutes
             ])
             .build(),
     }
@@ -2394,6 +2458,28 @@ pub static SERVER_METRICS: LazyLock<ServerMetrics> = LazyLock::new(|| {
             )
             .with_unit("{request}")
             .build(),
+
+        requests: meter
+            .u64_counter("server_requests")
+            .with_description(
+                "gRPC requests served, by rpc.path and rpc.grpc.status_code. Counted when the \
+                 response ends.",
+            )
+            .with_unit("{request}")
+            .build(),
+
+        request_duration: meter
+            .f64_histogram("server_request_duration")
+            .with_description(
+                "Time from the call until the response body ends, in seconds. A streaming \
+                 response includes the transfer.",
+            )
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+                300.0,
+            ])
+            .build(),
     }
 });
 
@@ -2404,6 +2490,10 @@ pub struct ServerMetrics {
     pub connections: metrics::UpDownCounter<i64>,
     /// Requests in progress, by `rpc.path`
     pub inflight_requests: metrics::UpDownCounter<i64>,
+    /// Finished requests, by `rpc.path` and `rpc.grpc.status_code`
+    pub requests: metrics::Counter<u64>,
+    /// Duration of finished requests, with the attributes of `requests`
+    pub request_duration: metrics::Histogram<f64>,
 }
 
 impl ServerMetrics {

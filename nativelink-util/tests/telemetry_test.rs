@@ -14,6 +14,7 @@ use axum::{Router, middleware};
 use ginepro::{LoadBalancedChannel, LookupService, ServiceDefinition};
 use hyper::{Request, Response, StatusCode, Uri};
 use nativelink_macro::nativelink_test;
+use nativelink_util::metrics::ServerMetrics;
 use nativelink_util::telemetry::{
     ClientHeaders, NL_OTEL_ENDPOINT, inject_current_context, maybe_load_balanced_channel,
 };
@@ -571,10 +572,7 @@ async fn inflight_layer_counts_until_body_dropped() -> Result<(), Box<dyn core::
     let meter_provider = SdkMeterProvider::builder()
         .with_periodic_exporter(exporter)
         .build();
-    let counter = meter_provider
-        .meter("nativelink_test")
-        .i64_up_down_counter("server_inflight_requests")
-        .build();
+    let server_metrics = test_server_metrics(&meter_provider);
 
     let svc = Router::new()
         .route(
@@ -585,7 +583,9 @@ async fn inflight_layer_counts_until_body_dropped() -> Result<(), Box<dyn core::
                 >())
             }),
         )
-        .layer(nativelink_util::telemetry::InFlightLayer::new(counter));
+        .layer(nativelink_util::telemetry::InFlightLayer::new(
+            &server_metrics,
+        ));
 
     let inflight_after_flush = || -> Result<Vec<String>, Box<dyn core::error::Error>> {
         meter_provider.force_flush()?;
@@ -610,6 +610,104 @@ async fn inflight_layer_counts_until_body_dropped() -> Result<(), Box<dyn core::
 
     drop(response);
     assert_eq!(inflight_after_flush()?, vec![value(0)]);
+
+    meter_provider.shutdown()?;
+    Ok(())
+}
+
+/// Server instruments on `meter_provider`, which the test can read.
+fn test_server_metrics(meter_provider: &SdkMeterProvider) -> ServerMetrics {
+    let meter = meter_provider.meter("nativelink_test");
+    ServerMetrics {
+        connections: meter.i64_up_down_counter("server_connections").build(),
+        inflight_requests: meter
+            .i64_up_down_counter("server_inflight_requests")
+            .build(),
+        requests: meter.u64_counter("server_requests").build(),
+        request_duration: meter.f64_histogram("server_request_duration").build(),
+    }
+}
+
+// Each request counts once, with the gRPC status of how its response ended.
+#[nativelink_test(flavor = "multi_thread", worker_threads = 2)]
+async fn inflight_layer_counts_requests_by_grpc_status() -> Result<(), Box<dyn core::error::Error>>
+{
+    let (port, received) = spawn_test_collector().await?;
+    let exporter = MetricExporter::builder()
+        .with_tonic()
+        .with_endpoint(format!("http://127.0.0.1:{port}"))
+        .with_protocol(Protocol::Grpc)
+        .build()?;
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter)
+        .build();
+    let server_metrics = test_server_metrics(&meter_provider);
+
+    let svc = Router::new()
+        // A trailers-only error: the status is in the headers.
+        .route(
+            "/svc/Fail",
+            axum::routing::post(|| async { ([("grpc-status", "5")], axum::body::Body::empty()) }),
+        )
+        // A streamed response that ends with the status in its trailers.
+        .route(
+            "/svc/Ok",
+            axum::routing::post(|| async {
+                let mut trailers = hyper::HeaderMap::new();
+                trailers.insert("grpc-status", hyper::header::HeaderValue::from_static("0"));
+                axum::body::Body::new(http_body_util::StreamBody::new(futures::stream::iter([
+                    Ok::<_, Infallible>(hyper::body::Frame::data(bytes::Bytes::from("data"))),
+                    Ok(hyper::body::Frame::trailers(trailers)),
+                ])))
+            }),
+        )
+        // A stream that the client drops before it ends.
+        .route(
+            "/svc/Read",
+            axum::routing::post(|| async {
+                axum::body::Body::from_stream(futures::stream::pending::<
+                    Result<bytes::Bytes, Infallible>,
+                >())
+            }),
+        )
+        .layer(nativelink_util::telemetry::InFlightLayer::new(
+            &server_metrics,
+        ));
+
+    for path in ["/svc/Fail", "/svc/Ok", "/svc/Read"] {
+        let request = Request::post(path).body(axum::body::Body::empty())?;
+        let response = svc.clone().oneshot(request).await?;
+        if path == "/svc/Read" {
+            drop(response);
+        } else {
+            http_body_util::BodyExt::collect(response.into_body()).await?;
+        }
+    }
+
+    meter_provider.force_flush()?;
+    let requests = received.lock().unwrap().split_off(0);
+    let counted: Vec<Vec<String>> = extract_sum_data_points(&requests)
+        .into_iter()
+        .filter(|(name, ..)| name == "server_requests")
+        .map(|(_, _, attributes, _)| attributes)
+        .collect();
+    // Proto attribute values print differently from `KeyValue`, so compare
+    // the values that matter.
+    let has = |path: &str, code: &str| {
+        counted.iter().any(|attributes| {
+            attributes.iter().any(|a| a.contains(path))
+                && attributes.iter().any(|a| {
+                    a.contains("rpc.grpc.status_code") && a.contains(&format!("IntValue({code})"))
+                })
+        })
+    };
+    assert!(
+        has("/svc/Fail", "5"),
+        "NOT_FOUND from the headers: {counted:?}"
+    );
+    assert!(has("/svc/Ok", "0"), "OK from the trailers: {counted:?}");
+    assert!(has("/svc/Read", "1"), "CANCELLED on drop: {counted:?}");
+    assert_eq!(counted.len(), 3, "one series per request: {counted:?}");
 
     meter_provider.shutdown()?;
     Ok(())

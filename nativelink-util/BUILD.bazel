@@ -27,6 +27,7 @@ rust_library(
         "src/known_platform_property_provider.rs",
         "src/lib.rs",
         "src/metrics.rs",
+        "src/metrics_for_tests.rs",
         "src/metrics_utils.rs",
         "src/operation_state_manager.rs",
         "src/origin_event.rs",

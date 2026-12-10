@@ -229,12 +229,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(nativelink_store_operations_total{cache_operation_name=\"read\", cache_operation_result=\"success\", store_type=~\"$store_type\", service_namespace=~\"$instance\", store_name=~\"$store_name\"}[$__rate_interval])) / sum(rate(nativelink_store_operations_total{cache_operation_name=\"read\", store_type=~\"$store_type\", service_namespace=~\"$instance\", store_name=~\"$store_name\"}[$__rate_interval]))",
+          "expr": "1 - sum(rate(nativelink_store_operations_total{cache_operation_name=\"read\", cache_operation_result=\"error\", store_type=~\"$store_type\", service_namespace=~\"$instance\", store_name=~\"$store_name\"}[$__rate_interval]) or vector(0)) / sum(rate(nativelink_store_operations_total{cache_operation_name=\"read\", store_type=~\"$store_type\", service_namespace=~\"$instance\", store_name=~\"$store_name\"}[$__rate_interval]))",
           "legendFormat": "Read Success Rate",
           "refId": "A"
         }
       ],
-      "title": "Read Success Rate",
+      "title": "Read Availability",
       "type": "stat"
     },
     {
