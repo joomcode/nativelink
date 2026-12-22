@@ -904,6 +904,15 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         });
 
         loop {
+            // A shutdown that came before the worker registered, for example
+            // a pod deleted during startup: exit without registering, so the
+            // scheduler never gives this worker an action.
+            if let Ok(shutdown_guard) = shutdown_rx.try_recv() {
+                info!("Shutdown requested before the worker registered, exiting");
+                drop(shutdown_guard);
+                return Ok(());
+            }
+
             // First connect to our endpoint.
             let mut client = match (self.connection_factory)().await {
                 Ok(client) => client,

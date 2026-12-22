@@ -195,6 +195,7 @@ async fn inner_main(
     cfg: CasConfig,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
+    startup_complete_tx: Sender<()>,
 ) -> Result<(), Error> {
     const fn into_encoding(from: HttpCompressionAlgorithm) -> Option<CompressionEncoding> {
         match from {
@@ -809,6 +810,9 @@ async fn inner_main(
         }
         Ok(())
     }));
+    // Every shutdown subscriber of the startup exists now. The SIGTERM
+    // handler waits for this before it broadcasts the shutdown.
+    drop(startup_complete_tx.send(()));
 
     if let Err(e) = try_join_all(root_futures).await {
         panic!("{e:?}");
@@ -896,6 +900,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
     #[allow(unused_variables)]
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = oneshot::channel();
+    #[allow(unused_variables, unused_mut)]
+    let (startup_complete_tx, mut startup_complete_rx) = oneshot::channel();
 
     #[cfg(target_family = "unix")]
     #[expect(clippy::disallowed_methods, reason = "signal handler on main runtime")]
@@ -905,6 +911,16 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             .recv()
             .await;
         warn!("Process terminated via SIGTERM");
+        // A broadcast reaches only the receivers that exist when it is sent.
+        // A SIGTERM during startup, for example when a pod is deleted right
+        // after it starts, used to reach no receiver: the process then ran
+        // as usual and was SIGKILLed at the end of the grace period, during
+        // its work. So wait until startup has created all receivers.
+        // Closed means that startup failed, and main() exits with its error.
+        if let Err(oneshot::error::TryRecvError::Empty) = startup_complete_rx.try_recv() {
+            warn!("SIGTERM came during startup, shutting down when startup completes");
+            drop(startup_complete_rx.await);
+        }
         drop(shutdown_tx_clone.send(shutdown_guard.clone()));
         scheduler_shutdown_rx
             .await
@@ -929,7 +945,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     runtime
         .block_on(async {
             trace_span!("main")
-                .in_scope(|| async { inner_main(cfg, shutdown_tx, scheduler_shutdown_tx).await })
+                .in_scope(|| async {
+                    inner_main(cfg, shutdown_tx, scheduler_shutdown_tx, startup_complete_tx).await
+                })
                 .await
         })
         .err_tip(|| "main() function failed")?;

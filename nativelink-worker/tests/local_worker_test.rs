@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 #[cfg(target_family = "unix")]
@@ -54,18 +55,20 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::common::{DigestInfo, encode_stream_proto, fs, make_temp_path};
 use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::Store;
-use nativelink_worker::local_worker::new_local_worker;
 #[cfg(target_family = "unix")]
 use nativelink_worker::local_worker::preconditions_met;
+use nativelink_worker::local_worker::{LocalWorker, new_local_worker};
 use pretty_assertions::assert_eq;
 use prost::Message;
 use tokio::io::AsyncWriteExt;
-use tokio::time::sleep;
+use tokio::sync::broadcast;
+use tokio::time::{sleep, timeout};
 use utils::local_worker_test_utils::{
-    setup_grpc_stream, setup_local_worker, setup_local_worker_with_config,
+    MockWorkerApiClient, setup_grpc_stream, setup_local_worker, setup_local_worker_with_config,
 };
-use utils::mock_running_actions_manager::MockRunningAction;
+use utils::mock_running_actions_manager::{MockRunningAction, MockRunningActionsManager};
 
 const INSTANCE_NAME: &str = "foo";
 
@@ -414,6 +417,37 @@ async fn simple_worker_start_action_test() -> Result<(), Error> {
         }
     );
 
+    Ok(())
+}
+
+#[nativelink_test]
+async fn shutdown_before_registration_exits_without_connecting_test() -> Result<(), Error> {
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_clone = connects.clone();
+    let worker = LocalWorker::new_with_connection_factory_and_actions_manager(
+        Arc::new(LocalWorkerConfig::default()),
+        Arc::new(MockRunningActionsManager::new()),
+        Box::new(move || {
+            connects_clone.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(MockWorkerApiClient::new()) })
+        }),
+        Box::new(move |_| Box::pin(async move { /* No sleep */ })),
+    );
+    // The SIGTERM handler broadcast the shutdown before the worker ran.
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownGuard>(1);
+    shutdown_tx
+        .send(ShutdownGuard::default())
+        .map_err(|e| make_input_err!("Could not send shutdown: {e:?}"))?;
+
+    // Without the check, the worker connects and waits for the scheduler forever.
+    timeout(
+        Duration::from_secs(5),
+        worker.run(shutdown_tx.clone(), shutdown_rx),
+    )
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "Worker did not exit"))??;
+
+    assert_eq!(connects.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
@@ -1211,7 +1245,7 @@ async fn keep_alive_fail_with_running_action_disconnects() -> Result<(), Error> 
         .await;
 
     // The mock fails the second KeepAlive. Leaving `run()` kills all actions.
-    tokio::time::timeout(
+    timeout(
         Duration::from_secs(10),
         test_context.actions_manager.expect_kill_all(),
     )
