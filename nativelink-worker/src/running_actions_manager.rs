@@ -2942,11 +2942,9 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         // The worker reports the result to the scheduler only after this
         // returns, so an AC write that never finishes would leave the action
         // Executing forever.
-        let cache_fut = self.upload_action_results.cache_action_result(
-            action_info,
-            action_result,
-            hasher,
-        );
+        let cache_fut =
+            self.upload_action_results
+                .cache_action_result(action_info, action_result, hasher);
         self.metrics
             .wrap_cache_action_result(async {
                 tokio::time::timeout(self.max_upload_timeout, Box::pin(cache_fut))
