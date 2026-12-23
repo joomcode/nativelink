@@ -58,7 +58,11 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use opentelemetry::KeyValue;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::time::Instant;
+
+use crate::metrics::RUNNING_ACTIONS_METRICS;
 
 /// Whether the fork guard is active. Off by default; flipped once at startup by
 /// [`set_enabled`]. Read on every spawn/exec-write, so kept as a cheap atomic.
@@ -68,6 +72,14 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// write. There is exactly one instance per worker process; `fork`/`ETXTBSY`
 /// is inherently a process-wide concern, so a `static` is the correct scope.
 static FORK_GUARD: RwLock<()> = RwLock::const_new(());
+
+/// Records how long one side waited for the guard.
+fn record_wait(start: Instant, side: &'static str) {
+    RUNNING_ACTIONS_METRICS.fork_guard_wait_duration.record(
+        start.elapsed().as_secs_f64() * 1000.0,
+        &[KeyValue::new("side", side)],
+    );
+}
 
 /// Enable or disable the fork guard for the whole process. Call once at worker
 /// startup from config, before any action executes. Applies to both guard
@@ -106,7 +118,10 @@ pub enum ExecWriteGuard {
 /// on an about-to-be-executed inode. A no-op when the guard is disabled.
 pub async fn spawn_guard() -> SpawnGuard {
     if is_enabled() {
-        SpawnGuard::Held(FORK_GUARD.read().await)
+        let start = Instant::now();
+        let guard = FORK_GUARD.read().await;
+        record_wait(start, "spawn");
+        SpawnGuard::Held(guard)
     } else {
         SpawnGuard::Disabled
     }
@@ -121,7 +136,10 @@ pub async fn spawn_guard() -> SpawnGuard {
 /// the guard is disabled.
 pub async fn exec_write_guard() -> ExecWriteGuard {
     if is_enabled() {
-        ExecWriteGuard::Held(FORK_GUARD.write().await)
+        let start = Instant::now();
+        let guard = FORK_GUARD.write().await;
+        record_wait(start, "exec_write");
+        ExecWriteGuard::Held(guard)
     } else {
         ExecWriteGuard::Disabled
     }

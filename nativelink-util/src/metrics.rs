@@ -1654,6 +1654,15 @@ pub static RUNNING_ACTIONS_METRICS: LazyLock<RunningActionsMetrics> = LazyLock::
             .with_boundaries(duration_boundaries.clone())
             .build(),
 
+        fork_guard_wait_duration: meter
+            .f64_histogram("running_actions_fork_guard_wait_duration")
+            .with_description(
+                "Wait for the process-global fork guard, by side: spawn or exec_write",
+            )
+            .with_unit("ms")
+            .with_boundaries(duration_boundaries.clone())
+            .build(),
+
         child_process_success_error_code: meter
             .u64_counter("running_actions_child_process_success_exit_code")
             .with_description("Number of child processes with success exit code (0)")
@@ -1812,6 +1821,9 @@ pub struct RunningActionsMetrics {
     pub child_process_calls: metrics::Counter<u64>,
     pub child_process_successes: metrics::Counter<u64>,
     pub child_process_duration: metrics::Histogram<f64>,
+    /// Wait for the fork guard. The execute duration includes the spawn side,
+    /// the `child_process` duration does not.
+    pub fork_guard_wait_duration: metrics::Histogram<f64>,
     pub child_process_success_error_code: metrics::Counter<u64>,
     pub child_process_failure_error_code: metrics::Counter<u64>,
 
