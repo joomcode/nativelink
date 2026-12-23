@@ -1183,7 +1183,11 @@ pub struct ExperimentalGcsSpec {
     #[serde(default, deserialize_with = "convert_string_with_shellexpand")]
     pub bucket: String,
 
-    /// Chunk size for resumable uploads.
+    /// Chunk size for resumable uploads, rounded to a multiple of 256KiB.
+    ///
+    /// Chunks of one object are uploaded one after the other, so a larger
+    /// chunk means fewer round trips. Each upload in flight buffers at least
+    /// one chunk in memory.
     ///
     /// Default: 2MB
     #[serde(

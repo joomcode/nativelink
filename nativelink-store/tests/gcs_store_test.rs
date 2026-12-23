@@ -837,6 +837,39 @@ async fn large_file_update_test() -> Result<(), Error> {
 }
 
 #[nativelink_test]
+async fn resumable_chunk_size_above_default_is_used() -> Result<(), Error> {
+    const MIB: usize = 1024 * 1024;
+    const DATA_SIZE: usize = 40 * MIB;
+
+    let mock_ops = Arc::new(MockGcsOperations::new());
+    let store = GcsStore::new_with_ops(
+        &ExperimentalGcsSpec {
+            bucket: BUCKET_NAME.to_string(),
+            resumable_chunk_size: Some(16 * MIB),
+            ..Default::default()
+        },
+        mock_ops.clone(),
+        MockInstantWrapped::default,
+    )?;
+
+    let digest = DigestInfo::try_new(VALID_HASH1, DATA_SIZE as u64)?;
+    store
+        .update_oneshot(to_store_key(digest), Bytes::from(vec![7u8; DATA_SIZE]))
+        .await?;
+
+    // Every chunk is one sequential round trip to GCS: 16 + 16 + 8 MiB.
+    assert_eq!(
+        mock_ops
+            .get_call_counts()
+            .upload_chunk_calls
+            .load(Ordering::Relaxed),
+        3
+    );
+
+    Ok(())
+}
+
+#[nativelink_test]
 async fn test_content_type() -> Result<(), Error> {
     // Create mock GCS operations
     let mock_ops = Arc::new(MockGcsOperations::new());

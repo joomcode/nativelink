@@ -145,8 +145,7 @@ where
             delay.mul_f32(jitter_amt.mul_add(rand::rng().random::<f32>() - 0.5, 1.))
         });
 
-        let max_chunk_size =
-            core::cmp::min(spec.resumable_chunk_size.unwrap_or(CHUNK_SIZE), CHUNK_SIZE);
+        let max_chunk_size = spec.resumable_chunk_size.unwrap_or(CHUNK_SIZE);
 
         let max_chunk_size = if max_chunk_size.is_multiple_of(CHUNK_MULTIPLE) {
             max_chunk_size
