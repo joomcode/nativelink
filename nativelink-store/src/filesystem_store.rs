@@ -984,6 +984,33 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     executable_evicting_map: Option<Arc<ExecutableEvictingMap>>,
 }
 
+/// Whether the content can be the target of an `execve`: an ELF file or a `#!`
+/// script.
+// ponytail: a script without `#!` that is run by path is missed and can still
+// hit ETXTBSY. Retry the spawn on ETXTBSY if that ever shows up.
+#[cfg(unix)]
+fn has_executable_magic(path: &OsStr) -> Result<bool, Error> {
+    use std::io::Read;
+    let mut magic = Vec::with_capacity(4);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(4).read_to_end(&mut magic))
+        .map_err(|e| make_err!(Code::Internal, "executable-variant read magic: {e:?}"))?;
+    Ok(magic == b"\x7fELF" || magic.starts_with(b"#!"))
+}
+
+#[cfg(unix)]
+fn copy_executable_variant(src: &OsStr, dst: &OsStr) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::copy(src, dst)
+        .map_err(|e| make_err!(Code::Internal, "executable-variant copy failed: {e:?}"))?;
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o555)).map_err(|e| {
+        make_err!(
+            Code::Internal,
+            "executable-variant chmod 0o555 failed: {e:?}"
+        )
+    })
+}
+
 impl<Fe: FileEntry> FilesystemStore<Fe> {
     pub async fn new(spec: &FilesystemSpec) -> Result<Arc<Self>, Error> {
         Self::new_with_timeout_and_rename_fn(spec, |from, to| std::fs::rename(from, to)).await
@@ -1318,27 +1345,32 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // exclusive with process spawning, so no child is ever forked while the
         // fd is open. Held for exactly the copy, released before the
         // (fd-free) publish below. See `nativelink_util::fork_guard`.
-        {
-            let _fork_guard = fork_guard::exec_write_guard().await;
+        //
+        // Bazel marks every input executable, so most variants are sources and
+        // archives that are never executed. Those are copied without the guard:
+        // it is process-wide, and taking it for each input stalls all spawns.
+        let copied = {
             let src_path = src_path.clone();
             let temp_owned = temp_owned.clone();
             spawn_blocking!(
-                "filesystem_store_executable_variant_copy",
-                move || -> Result<(), Error> {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::copy(&src_path, &temp_owned).map_err(|e| {
-                        make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
-                    })?;
-                    std::fs::set_permissions(&temp_owned, std::fs::Permissions::from_mode(0o555))
-                        .map_err(|e| {
-                        make_err!(
-                            Code::Internal,
-                            "executable-variant chmod 0o555 failed: {e:?}"
-                        )
-                    })?;
-                    Ok(())
+                "filesystem_store_executable_variant_copy_unguarded",
+                move || -> Result<bool, Error> {
+                    if has_executable_magic(&src_path)? {
+                        return Ok(false);
+                    }
+                    copy_executable_variant(&src_path, &temp_owned)?;
+                    Ok(true)
                 }
             )
+            .await
+            .err_tip(|| "executable-variant copy spawn_blocking join failed")??
+        };
+        if !copied {
+            let _fork_guard = fork_guard::exec_write_guard().await;
+            let temp_owned = temp_owned.clone();
+            spawn_blocking!("filesystem_store_executable_variant_copy", move || {
+                copy_executable_variant(&src_path, &temp_owned)
+            })
             .await
             .err_tip(|| "executable-variant copy spawn_blocking join failed")??;
         }

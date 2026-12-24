@@ -1667,6 +1667,51 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
     Ok(())
 }
 
+/// Bazel marks every input executable, so the exclusive side of the fork guard
+/// must be taken only for content that can be executed. Other content must not
+/// wait for process spawns (or block them).
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn only_executable_content_waits_for_fork_guard() -> Result<(), Error> {
+    use nativelink_util::fork_guard;
+
+    let store = Box::pin(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        })
+        .await?,
+    );
+    let cases: [(&[u8], bool); 5] = [
+        (b"!<arch>\n__.PKGDEF", false),
+        (b"package main\n", false),
+        (b"#", false),
+        (b"\x7fELF\x02\x01\x01", true),
+        (b"#!/bin/sh\n", true),
+    ];
+
+    fork_guard::set_enabled(true);
+    for (i, (content, must_wait)) in cases.into_iter().enumerate() {
+        let digest = DigestInfo::new([u8::try_from(i).unwrap() + 1; 32], content.len() as u64);
+        store
+            .update_oneshot(digest, Bytes::from_static(content))
+            .await?;
+
+        let spawn = fork_guard::spawn_guard().await;
+        let mut source = core::pin::pin!(store.get_executable_hardlink_source(&digest));
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut source).await;
+        assert_eq!(early.is_err(), must_wait, "content {content:?}");
+        drop(spawn);
+        let source = match early {
+            Ok(source) => source?,
+            Err(_) => source.await?,
+        };
+        assert_eq!(read_file_contents(source.path()).await?, content);
+    }
+    Ok(())
+}
+
 /// With `executable_eviction_policy` unset (the default), executable variants
 /// are never reclaimed at runtime — they only count against the directory wipe
 /// on the next startup. This is the historical behavior the eviction feature

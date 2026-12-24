@@ -39,10 +39,11 @@
 //! span its writable fd is open; process spawning takes the **shared** (reader)
 //! side across the `fork`→`exec`. Because the two sides are mutually exclusive,
 //! no child is ever forked while an executable's writable fd is open, so no
-//! child can inherit it. Spawns stay fully concurrent with one another, and
-//! executable creation is rare (once per digest), so steady state is
-//! contention-free and the cold-path cost is a brief spawn quiesce bounded by a
-//! single copy.
+//! child can inherit it. Spawns stay fully concurrent with one another.
+//!
+//! Take the exclusive side only for content that can be executed (ELF or `#!`).
+//! Clients such as Bazel mark every input executable, and the guard is
+//! process-wide: one acquisition per input file stalls all spawns.
 //!
 //! # Opt-in
 //!
