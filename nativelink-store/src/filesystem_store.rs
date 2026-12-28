@@ -999,11 +999,9 @@ fn has_executable_magic(path: &OsStr) -> Result<bool, Error> {
 }
 
 #[cfg(unix)]
-fn copy_executable_variant(src: &OsStr, dst: &OsStr) -> Result<(), Error> {
+fn set_executable_mode(path: &OsStr) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::copy(src, dst)
-        .map_err(|e| make_err!(Code::Internal, "executable-variant copy failed: {e:?}"))?;
-    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o555)).map_err(|e| {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).map_err(|e| {
         make_err!(
             Code::Internal,
             "executable-variant chmod 0o555 failed: {e:?}"
@@ -1168,15 +1166,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .then(|| ExecutableHardlinkSource::untracked(variant_path))
     }
 
-    /// Returns the path to a private, read-only **executable** (0o555) copy of
-    /// the blob for `digest`, creating it at most once. Callers **hardlink**
-    /// the returned path into action input trees instead of copying the
-    /// executable per action.
+    /// Returns the path to a read-only **executable** (0o555) variant of the
+    /// blob for `digest`, creating it at most once. Callers **hardlink** the
+    /// returned path into action input trees instead of copying the executable
+    /// per action. The variant is a private copy for content that can be
+    /// executed (ELF, `#!`), and a hardlink to the CAS blob for all other
+    /// content. The rest of this comment is about the private copy.
     ///
     /// Why this exists: a CAS blob is stored read-only **0o444** and shared
     /// across actions by hardlink, so it cannot carry the executable bit and
-    /// must never be `chmod`'d (that mutates the shared inode — the #2347
-    /// corruption class). Materializing an executable input therefore needs a
+    /// must not be `chmod`'d per action (that mutates the shared inode — the
+    /// #2347 corruption class). Materializing an executable input therefore needs a
     /// separate 0o555 inode. Doing that copy *per action* opens a writable fd
     /// in the worker's hot path; under fork-heavy concurrency a child can
     /// inherit that fd and a concurrent `execve` of the executable then fails
@@ -1324,12 +1324,42 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .get_file_entry_for_digest(digest)
             .await
             .err_tip(|| "Resolving CAS blob for executable variant")?;
-        // The variant is a byte-for-byte copy of the blob, so it occupies the
-        // same block-aligned footprint on disk.
+        // A copied variant occupies the same block-aligned footprint as the
+        // blob. A linked one occupies nothing, but is accounted the same way.
         let size_on_disk = file_entry.size_on_disk();
-        let src_path = file_entry
-            .get_file_path_locked(|p| async move { Ok(p) })
+
+        // Bazel marks every input executable, so most variants are sources and
+        // archives that are never executed. Those need no private inode: no
+        // `execve` can hit `ETXTBSY` on them. Hardlink the blob itself instead
+        // of writing its bytes a second time, and add the +x bit to the shared
+        // inode. The blob stays read-only, but an action that takes the same
+        // blob as a non-executable input also sees +x.
+        //
+        // The path lock is held across the link, so an eviction cannot move
+        // the blob in between.
+        let link_path = variant_path.to_os_string();
+        let copy_from = file_entry
+            .get_file_path_locked(|src| async move {
+                spawn_blocking!(
+                    "filesystem_store_executable_variant_link",
+                    move || -> Result<Option<OsString>, Error> {
+                        if has_executable_magic(&src)? {
+                            return Ok(Some(src));
+                        }
+                        set_executable_mode(&src)?;
+                        std::fs::hard_link(&src, &link_path).map_err(|e| {
+                            make_err!(Code::Internal, "executable-variant link failed: {e:?}")
+                        })?;
+                        Ok(None)
+                    }
+                )
+                .await
+                .err_tip(|| "executable-variant link spawn_blocking join failed")?
+            })
             .await?;
+        let Some(src_path) = copy_from else {
+            return Ok(size_on_disk);
+        };
 
         let variant_owned = variant_path.to_os_string();
         let mut temp_owned = variant_path.to_os_string();
@@ -1345,31 +1375,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // exclusive with process spawning, so no child is ever forked while the
         // fd is open. Held for exactly the copy, released before the
         // (fd-free) publish below. See `nativelink_util::fork_guard`.
-        //
-        // Bazel marks every input executable, so most variants are sources and
-        // archives that are never executed. Those are copied without the guard:
-        // it is process-wide, and taking it for each input stalls all spawns.
-        let copied = {
-            let src_path = src_path.clone();
-            let temp_owned = temp_owned.clone();
-            spawn_blocking!(
-                "filesystem_store_executable_variant_copy_unguarded",
-                move || -> Result<bool, Error> {
-                    if has_executable_magic(&src_path)? {
-                        return Ok(false);
-                    }
-                    copy_executable_variant(&src_path, &temp_owned)?;
-                    Ok(true)
-                }
-            )
-            .await
-            .err_tip(|| "executable-variant copy spawn_blocking join failed")??
-        };
-        if !copied {
+        {
             let _fork_guard = fork_guard::exec_write_guard().await;
             let temp_owned = temp_owned.clone();
             spawn_blocking!("filesystem_store_executable_variant_copy", move || {
-                copy_executable_variant(&src_path, &temp_owned)
+                std::fs::copy(&src_path, &temp_owned).map_err(|e| {
+                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
+                })?;
+                set_executable_mode(&temp_owned)
             })
             .await
             .err_tip(|| "executable-variant copy spawn_blocking join failed")??;

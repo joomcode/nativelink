@@ -1579,7 +1579,8 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
 
     let content_path = make_temp_path("content_path");
     let temp_path = make_temp_path("temp_path");
-    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let content = "#!/bin/sh\n";
+    let digest = DigestInfo::try_new(HASH1, content.len())?;
 
     let store = Box::pin(
         FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
@@ -1589,7 +1590,7 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
         })
         .await?,
     );
-    store.update_oneshot(digest, VALUE1.into()).await?;
+    store.update_oneshot(digest, content.into()).await?;
 
     // The CAS blob itself is stored read-only 0o444.
     let blob_path = OsString::from(format!("{content_path}/{DIGEST_FOLDER}/{digest}"));
@@ -1617,7 +1618,7 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
     );
     assert_eq!(
         read_file_contents(exec1.path()).await?,
-        VALUE1.as_bytes(),
+        content.as_bytes(),
         "executable variant content must match the CAS blob"
     );
 
@@ -1664,6 +1665,73 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
         "materialized executable must carry the +x bits"
     );
 
+    Ok(())
+}
+
+/// Content that cannot be executed must not be written a second time: its
+/// variant is a hardlink to the CAS blob. Eviction of the blob must still remove
+/// the variant, and must not affect a link that an action already holds.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn non_executable_content_is_linked_not_copied() -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    for executable_eviction_policy in [None, Some(EvictionPolicy::default())] {
+        let content_path = make_temp_path("content_path");
+        let temp_path = make_temp_path("temp_path");
+        let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+        let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+        let store = Box::pin(
+            FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                eviction_policy: Some(EvictionPolicy {
+                    max_count: 1,
+                    ..Default::default()
+                }),
+                executable_eviction_policy,
+                ..Default::default()
+            })
+            .await?,
+        );
+        store.update_oneshot(digest, VALUE1.into()).await?;
+        let blob_path = OsString::from(format!("{content_path}/{DIGEST_FOLDER}/{digest}"));
+
+        let source = store.get_executable_hardlink_source(&digest).await?;
+        let blob = fs::metadata(&blob_path).await?;
+        let variant = fs::metadata(source.path()).await?;
+        assert_eq!(variant.ino(), blob.ino(), "variant must share the inode");
+        assert_eq!(variant.mode() & 0o777, 0o555);
+        assert_eq!(
+            store.get_part_unchunked(digest, 0, None).await?,
+            VALUE1.as_bytes(),
+            "the blob must stay readable"
+        );
+
+        let again = store.get_executable_hardlink_source(&digest).await?;
+        assert_eq!(source.path(), again.path(), "variant must be reused");
+        let variant_path = source.path().to_os_string();
+        let action_input = format!("{temp_path}/action_input");
+        fs::hard_link(source.path(), &action_input).await?;
+        drop((source, again));
+
+        // The second blob evicts the first one.
+        store.update_oneshot(digest2, VALUE2.into()).await?;
+        for path in [&blob_path, &variant_path] {
+            for _ in 0..1000 {
+                if fs::metadata(path).await.is_err() {
+                    break;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(fs::metadata(path).await.is_err(), "{path:?} must be gone");
+        }
+        assert_eq!(
+            read_file_contents(OsStr::new(&action_input)).await?,
+            VALUE1.as_bytes(),
+            "the input of a running action must survive the eviction"
+        );
+    }
     Ok(())
 }
 
