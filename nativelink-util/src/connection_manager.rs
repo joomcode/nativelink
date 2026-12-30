@@ -22,11 +22,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::Future;
+use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt, unfold};
+use hyper::rt::{Read, ReadBufCursor, Write};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioIo;
 use nativelink_config::stores::Retry;
 use nativelink_error::{Code, Error, make_err};
 use opentelemetry::KeyValue;
+use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tonic::codegen::http::Uri;
+use tonic::codegen::{Service, StdError};
 use tonic::transport::{Channel, Endpoint, channel};
 use tracing::{debug, error, info, warn};
 
@@ -331,11 +338,16 @@ impl ConnectionManagerWorker {
             .map(LoadBalancedOptions::max_connection_age)
             .filter(|age| !age.is_zero());
         let balanced_options = balanced_options.clone();
+        let connection_tx = self.connection_tx.clone();
         let connection_stream = unfold(endpoint.clone(), move |endpoint| {
             let balanced_options = balanced_options.clone();
+            let closed = NotifyClosed {
+                tx: connection_tx.clone(),
+                identifier,
+            };
             async move {
                 match balanced_options {
-                    Some(options) => Self::load_balanced_channel(endpoint, &options).await,
+                    Some(options) => Self::load_balanced_channel(endpoint, &options, closed).await,
                     None => Self::channel(endpoint).await,
                 }
             }
@@ -398,6 +410,7 @@ impl ConnectionManagerWorker {
     async fn load_balanced_channel(
         endpoint: Endpoint,
         options: &LoadBalancedOptions,
+        closed: NotifyClosed,
     ) -> Option<(RetryResult<Channel>, Endpoint)> {
         /// Spreads connection attempts across resolved addresses. Global on
         /// purpose: it only needs to keep the pool from dialing the same
@@ -463,7 +476,7 @@ impl ConnectionManagerWorker {
 
         Some((
             per_addr_endpoint
-                .connect()
+                .connect_with_connector(DialOnce::new(&per_addr_endpoint, closed))
                 .await
                 .map_err(|err| {
                     make_err!(
@@ -601,6 +614,109 @@ impl ConnectionManagerWorker {
     }
 }
 
+#[derive(Clone)]
+struct NotifyClosed {
+    tx: mpsc::UnboundedSender<ConnectionRequest>,
+    identifier: ChannelIdentifier,
+}
+
+struct DialOnce {
+    http: HttpConnector,
+    closed: Option<NotifyClosed>,
+}
+
+impl DialOnce {
+    fn new(endpoint: &Endpoint, closed: NotifyClosed) -> Self {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_nodelay(endpoint.get_tcp_nodelay());
+        http.set_keepalive(endpoint.get_tcp_keepalive());
+        http.set_connect_timeout(endpoint.get_connect_timeout());
+        Self {
+            http,
+            closed: Some(closed),
+        }
+    }
+}
+
+impl Service<Uri> for DialOnce {
+    type Response = DialedIo;
+    type Error = StdError;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let Some(closed) = self.closed.take() else {
+            return Box::pin(async move { Err(format!("Connection to {uri} was lost").into()) });
+        };
+        let dial = self.http.call(uri);
+        Box::pin(async move {
+            Ok(DialedIo {
+                io: dial.await?,
+                closed,
+            })
+        })
+    }
+}
+
+struct DialedIo {
+    io: TokioIo<TcpStream>,
+    closed: NotifyClosed,
+}
+
+impl Drop for DialedIo {
+    fn drop(&mut self) {
+        drop(
+            self.closed
+                .tx
+                .send(ConnectionRequest::Error((self.closed.identifier, false))),
+        );
+    }
+}
+
+impl Read for DialedIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl Write for DialedIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+}
+
 /// An instance of this is obtained for every communication with the gGRPC
 /// service.  This handles the permit for limiting concurrency, and also
 /// re-connecting the underlying channel on error.  It depends on users
@@ -659,7 +775,7 @@ impl core::fmt::Debug for ResponseFuture {
 
 /// This is mostly copied from `tonic::transport::channel` except it wraps it
 /// to allow messaging about connection success and failure.
-impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for Connection {
+impl Service<tonic::codegen::http::Request<tonic::body::Body>> for Connection {
     type Response = tonic::codegen::http::Response<tonic::body::Body>;
     type Error = tonic::transport::Error;
     type Future = ResponseFuture;

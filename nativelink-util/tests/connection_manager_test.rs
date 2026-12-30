@@ -35,20 +35,24 @@ use futures::StreamExt;
 use nativelink_config::stores::{GrpcEndpoint, Retry};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
+use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
 use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
 use nativelink_proto::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse,
 };
 use nativelink_util::background_spawn;
-use nativelink_util::connection_manager::ConnectionManager;
+use nativelink_util::connection_manager::{Connection, ConnectionManager};
 use nativelink_util::tls_utils::load_balanced_options;
 use pretty_assertions::assert_eq;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_stream::Stream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Endpoint, Server};
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 #[derive(Clone)]
 struct FakeByteStream;
@@ -311,5 +315,95 @@ async fn balanced_channel_is_replaced_after_max_age() -> Result<(), Error> {
         .expect("acquire blocked >5s — expired channel was not replaced")?;
     wait_for_accepted(&accepted, 2).await;
     drop(conn);
+    Ok(())
+}
+
+async fn call_reaches_backend(client: &mut ByteStreamClient<Connection>) -> bool {
+    timeout(
+        Duration::from_secs(5),
+        client.query_write_status(QueryWriteStatusRequest::default()),
+    )
+    .await
+    .expect("call blocked >5s")
+    .is_err_and(|status| status.code() == Code::Unimplemented)
+}
+
+async fn closable_grpc_server_endpoint() -> (Endpoint, Arc<AtomicUsize>, watch::Sender<()>) {
+    let backend = fake_grpc_server_endpoint().await;
+    let backend_addr = backend.uri().authority().unwrap().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    let (close_all, closed) = watch::channel(());
+    background_spawn!("connection_manager_test_closable_server", async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut backend = TcpStream::connect(&backend_addr).await.unwrap();
+            let mut closed = closed.clone();
+            closed.mark_unchanged();
+            counter.fetch_add(1, Ordering::SeqCst);
+            background_spawn!("connection_manager_test_closable_connection", async move {
+                tokio::select! {
+                    _ = copy_bidirectional(&mut client, &mut backend) => {}
+                    _ = closed.changed() => {}
+                }
+            });
+        }
+    });
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    (endpoint, accepted, close_all)
+}
+
+#[nativelink_test]
+async fn closed_balanced_connections_are_replaced_without_a_request() -> Result<(), Error> {
+    const CONNECTIONS: usize = 4;
+
+    let (endpoint, accepted, close_all) = closable_grpc_server_endpoint().await;
+    let options = load_balanced_options(&balanced_config(&endpoint, 0), Duration::ZERO)?;
+    let cm = ConnectionManager::new(
+        vec![(endpoint, Some(options))],
+        CONNECTIONS,
+        CONNECTIONS,
+        Retry::default(),
+        no_jitter(),
+    );
+    wait_for_accepted(&accepted, CONNECTIONS).await;
+    drop(cm.connection("established".into()).await?);
+
+    close_all.send_replace(());
+
+    wait_for_accepted(&accepted, 2 * CONNECTIONS).await;
+    for i in 0..CONNECTIONS {
+        let mut client = ByteStreamClient::new(cm.connection(format!("replaced-{i}")).await?);
+        assert!(call_reaches_backend(&mut client).await);
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 2 * CONNECTIONS);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn lost_balanced_connection_does_not_redial() -> Result<(), Error> {
+    let (endpoint, accepted, close_all) = closable_grpc_server_endpoint().await;
+    let options = load_balanced_options(&balanced_config(&endpoint, 0), Duration::ZERO)?;
+    let cm = ConnectionManager::new(
+        vec![(endpoint, Some(options))],
+        /* connections_per_endpoint = */ 1,
+        /* max_concurrent_requests = */ 2,
+        Retry::default(),
+        no_jitter(),
+    );
+    let mut lost = ByteStreamClient::new(cm.connection("lost".into()).await?);
+    assert!(call_reaches_backend(&mut lost).await);
+
+    close_all.send_replace(());
+    wait_for_accepted(&accepted, 2).await;
+
+    for _ in 0..3 {
+        assert!(!call_reaches_backend(&mut lost).await);
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    let mut replacement = ByteStreamClient::new(cm.connection("replacement".into()).await?);
+    assert!(call_reaches_backend(&mut replacement).await);
     Ok(())
 }
